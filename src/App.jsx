@@ -107,20 +107,29 @@ async function loadAllData() {
   const matchIdIdx = {};
   matches.forEach((m, i) => { matchIdIdx[String(m.id)] = i; });
 
-  // Helper: apply a real result into the matches array by home/away team ID
+  // Helper: apply a real result into the matches array by home/away team ID.
+  // Tries both team orderings — live sources may list teams opposite to the fixture.
   function applyResult(hId, aId, hScore, aScore, scorers1="null", scorers2="null", penH=null, penA=null) {
-    const key = `${hId}_${aId}`;
-    const idx = matchIdx[key];
-    if (idx == null) return false;
+    let idx = matchIdx[`${hId}_${aId}`];
+    let hs = hScore, as_ = aScore, sc1 = scorers1, sc2 = scorers2, ph = penH, pa = penA;
+    if (idx == null) {
+      // Try swapped order; swap all position-dependent values
+      idx = matchIdx[`${aId}_${hId}`];
+      if (idx == null) return false;
+      [hs, as_] = [aScore, hScore];
+      [sc1, sc2] = [scorers2, scorers1];
+      [ph, pa] = [penA, penH];
+    }
+    if (matches[idx]?.finished === "TRUE") return false; // already have a result
     matches[idx] = {
       ...matches[idx],
       finished:     "TRUE",
-      home_score:   String(hScore),
-      away_score:   String(aScore),
-      home_scorers: scorers1||"null",
-      away_scorers: scorers2||"null",
-      pen_home:     penH != null ? String(penH) : null,
-      pen_away:     penA != null ? String(penA) : null,
+      home_score:   String(hs),
+      away_score:   String(as_),
+      home_scorers: sc1||"null",
+      away_scorers: sc2||"null",
+      pen_home:     ph != null ? String(ph) : null,
+      pen_away:     pa != null ? String(pa) : null,
     };
     return true;
   }
@@ -136,16 +145,12 @@ async function loadAllData() {
       const hId = nameToId[normName(m.home_team_name_en || "")];
       const aId = nameToId[normName(m.away_team_name_en || "")];
       if (!hId || !aId) return;
-      const cur = matches[matchIdx[`${hId}_${aId}`]];
-      if (cur?.finished==="TRUE") return;
       applyResult(hId, aId, m.home_score, m.away_score, m.home_scorers, m.away_scorers,
         m.pen_home ?? null, m.pen_away ?? null);
     });
     allOfb.filter(m => m.score?.ft).forEach(om => {
       const hId = nameToId[normName(om.team1)], aId = nameToId[normName(om.team2)];
       if (!hId || !aId) return;
-      const cur = matches[matchIdx[`${hId}_${aId}`]];
-      if (cur?.finished==="TRUE") return;
       applyResult(hId, aId,
         om.score.ft[0], om.score.ft[1],
         (om.goals1||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
