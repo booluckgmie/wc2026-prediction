@@ -272,7 +272,7 @@ async function loadAllData() {
   const sourcesActive = [
     espnGames.length > 0 ? "ESPN" : null,
     wc26Games.length > 0 ? "WC26" : null,
-    ofbPlayed.length > 0 ? "OFB" : null,
+    (ofbRaw.matches||[]).some(m => m.score?.ft) ? "OFB" : null,
   ].filter(Boolean);
 
   return { teams, matches, stadiums, tables, sourcesActive };
