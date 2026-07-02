@@ -92,8 +92,20 @@ async function loadAllData() {
   // Build fast lookups
   const nameToId = {};
   teams.forEach(t => { nameToId[t.name_en] = t.id; });
-  const matchIdx = {};
-  matches.forEach((m, i) => { matchIdx[`${m.home_team_id}_${m.away_team_id}`] = i; });
+  const idToName = {};
+  teams.forEach(t => { idToName[t.id] = t.name_en; });
+
+  // matchIdx keyed by "homeId_awayId" — rebuilt after resolving knockout teams
+  let matchIdx = {};
+  function rebuildMatchIdx() {
+    matchIdx = {};
+    matches.forEach((m, i) => { matchIdx[`${m.home_team_id}_${m.away_team_id}`] = i; });
+  }
+  rebuildMatchIdx();
+
+  // Also keep a lookup by match ID for knockout resolution
+  const matchIdIdx = {};
+  matches.forEach((m, i) => { matchIdIdx[String(m.id)] = i; });
 
   // Helper: apply a real result into the matches array by home/away team ID
   function applyResult(hId, aId, hScore, aScore, scorers1="null", scorers2="null", penH=null, penA=null) {
@@ -113,40 +125,146 @@ async function loadAllData() {
     return true;
   }
 
-  // 1. ESPN — fastest updater, priority source
-  espnGames.forEach(eg => {
-    const hId = nameToId[eg.team1];
-    const aId = nameToId[eg.team2];
-    if (hId && aId) applyResult(hId, aId, eg.score1, eg.score2);
-  });
+  // ── PHASE 1: Apply group stage results ───────────────────────────────────────
+  // Process each source; group-stage matchIdx keys (real team IDs) work correctly.
+  function applyGroupResults(allOfb, allWc26, allEspn) {
+    allEspn.forEach(eg => {
+      const hId = nameToId[eg.team1], aId = nameToId[eg.team2];
+      if (hId && aId) applyResult(hId, aId, eg.score1, eg.score2);
+    });
+    allWc26.filter(m => m.finished==="TRUE" || m.finished===true).forEach(m => {
+      const hId = nameToId[normName(m.home_team_name_en || "")];
+      const aId = nameToId[normName(m.away_team_name_en || "")];
+      if (!hId || !aId) return;
+      const cur = matches[matchIdx[`${hId}_${aId}`]];
+      if (cur?.finished==="TRUE") return;
+      applyResult(hId, aId, m.home_score, m.away_score, m.home_scorers, m.away_scorers,
+        m.pen_home ?? null, m.pen_away ?? null);
+    });
+    allOfb.filter(m => m.score?.ft).forEach(om => {
+      const hId = nameToId[normName(om.team1)], aId = nameToId[normName(om.team2)];
+      if (!hId || !aId) return;
+      const cur = matches[matchIdx[`${hId}_${aId}`]];
+      if (cur?.finished==="TRUE") return;
+      applyResult(hId, aId,
+        om.score.ft[0], om.score.ft[1],
+        (om.goals1||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
+        (om.goals2||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
+        om.score.pen?.[0] ?? null, om.score.pen?.[1] ?? null,
+      );
+    });
+  }
+  applyGroupResults(ofbRaw.matches||[], wc26Games, espnGames);
 
-  // 2. worldcup26.ir — live REST API, fills gaps (works from user browser)
-  wc26Games.filter(m => m.finished==="TRUE" || m.finished===true).forEach(m => {
-    const hId = nameToId[normName(m.home_team_name_en || "")];
-    const aId = nameToId[normName(m.away_team_name_en || "")];
-    if (!hId || !aId) return;
-    const cur = matches[matchIdx[`${hId}_${aId}`]];
-    if (cur?.finished==="TRUE") return;
-    applyResult(hId, aId, m.home_score, m.away_score, m.home_scorers, m.away_scorers,
-      m.pen_home ?? null, m.pen_away ?? null);
-  });
+  // ── PHASE 2: Resolve knockout team IDs and stamp into match records ──────────
+  // Knockout fixtures have home/away team IDs = 0 in rezarahimiani. We resolve
+  // them from group standings so applyResult() can find them by ID key.
+  {
+    // Compute group standings from the now-merged group results
+    const grpSt = {};
+    matches.filter(m => m.type==="group" && m.group).forEach(m => {
+      if (!grpSt[m.group]) grpSt[m.group] = {};
+      [m.home_team_id, m.away_team_id].forEach(tid => {
+        if (tid && !grpSt[m.group][tid])
+          grpSt[m.group][tid] = {team_id:tid,pts:0,gd:0,gf:0};
+      });
+    });
+    // Apply API table data (handles groups not yet in OFB)
+    tables.forEach(g => {
+      if (g.teams.some(t => t.pts > 0 || t.mp > 0)) {
+        grpSt[g.group] = {};
+        g.teams.forEach(t => { grpSt[g.group][t.team_id] = t; });
+      }
+    });
+    // Overlay live match scores
+    matches.filter(m => m.type==="group" && m.finished==="TRUE" && m.home_score!=null).forEach(m => {
+      const hg = +m.home_score, ag = +m.away_score;
+      const he = grpSt[m.group]?.[m.home_team_id];
+      const ae = grpSt[m.group]?.[m.away_team_id];
+      // Only accumulate if NOT already counted via API table
+      if (he && !he.mp) {
+        he.pts += hg>ag?3:hg===ag?1:0; he.gd += hg-ag; he.gf += hg;
+        ae.pts += ag>hg?3:ag===hg?1:0; ae.gd += ag-hg; ae.gf += ag;
+      }
+    });
+    const sortedGroups = {};
+    Object.entries(grpSt).forEach(([g,obj]) => {
+      sortedGroups[g] = Object.values(obj).sort((a,b)=>b.pts-a.pts||b.gd-a.gd||b.gf-a.gf);
+    });
+    const thirds = Object.entries(sortedGroups)
+      .map(([g,teams]) => ({...teams[2], group:g}))
+      .filter(t => t?.team_id)
+      .sort((a,b) => b.pts-a.pts||b.gd-a.gd||b.gf-a.gf);
+    const thirdsUsed = new Set();
+    function nextThird(groups) {
+      for (const t of thirds) {
+        if (!thirdsUsed.has(t.team_id) && (!groups||groups.includes(t.group)))
+          { thirdsUsed.add(t.team_id); return t.team_id; }
+      }
+      for (const t of thirds) {
+        if (!thirdsUsed.has(t.team_id)) { thirdsUsed.add(t.team_id); return t.team_id; }
+      }
+      return null;
+    }
+    const koWinners = {}; // matchId → winner team_id (for later rounds)
+    ["r32","r16","qf","sf","third","final"].forEach(rnd => {
+      matches.filter(m => m.type===rnd)
+        .sort((a,b) => String(a.id).localeCompare(String(b.id),undefined,{numeric:true}))
+        .forEach(m => {
+          function resolveLabel(label, knownId) {
+            if (knownId && knownId !== "0" && knownId !== 0) return knownId;
+            if (!label) return null;
+            let lm;
+            lm = label.match(/^1([A-L])$/i) || label.match(/(?:winner|1st?)[^M]*\b([A-L])\b/i);
+            if (lm) return sortedGroups[lm[1].toUpperCase()]?.[0]?.team_id ?? null;
+            lm = label.match(/^2([A-L])$/i) || label.match(/(?:runner.?up|2nd?)[^M]*\b([A-L])\b/i);
+            if (lm) return sortedGroups[lm[1].toUpperCase()]?.[1]?.team_id ?? null;
+            if (/3rd|third|best/i.test(label)) {
+              const gs = (label.match(/\b([A-L])\b/g)||[]).map(s=>s.toUpperCase());
+              return nextThird(gs.length ? gs : null);
+            }
+            lm = label.match(/winner.*?(\d+)/i);
+            if (lm) return koWinners[lm[1]] ?? null;
+            lm = label.match(/loser.*?(\d+)/i);
+            if (lm) return koWinners[`L${lm[1]}`] ?? null;
+            return null;
+          }
+          const hid = resolveLabel(m.home_team_label, m.home_team_id);
+          const aid = resolveLabel(m.away_team_label, m.away_team_id);
+          // Stamp resolved IDs into the match record so matchIdx can find it
+          if (hid && aid) {
+            const idx = matchIdIdx[String(m.id)];
+            if (idx != null) {
+              matches[idx] = {...matches[idx], home_team_id: hid, away_team_id: aid};
+            }
+          }
+          // Track winner for subsequent rounds
+          const mi = matchIdIdx[String(m.id)];
+          const rec = mi != null ? matches[mi] : null;
+          if (rec?.finished==="TRUE" && rec.home_score!=null) {
+            const hg = +rec.home_score, ag = +rec.away_score;
+            let winner = hg>ag ? hid : ag>hg ? aid : null;
+            if (!winner) {
+              winner = rec.pen_home!=null ? (+rec.pen_home>+rec.pen_away?hid:aid) : hid;
+            }
+            koWinners[String(m.id)] = winner;
+            koWinners[`L${m.id}`] = winner===hid ? aid : hid;
+          } else if (hid) {
+            // For unplayed matches, predict winner via Poisson for subsequent resolution
+            const hn = idToName[hid], an = idToName[aid];
+            const res = hn&&an ? calcMatch(hn,an,"UEFA",70000,"base") : null;
+            const winner = res ? (res.W>=res.L?hid:aid) : hid;
+            koWinners[String(m.id)] = winner;
+            koWinners[`L${m.id}`] = winner===hid ? aid : hid;
+          }
+        });
+    });
+    // Rebuild matchIdx now that knockout matches have real team IDs
+    rebuildMatchIdx();
+  }
 
-  // 3. openfootball — community-maintained, includes score.pen for knockout shootouts
-  const ofbPlayed = (ofbRaw.matches||[]).filter(m => m.score?.ft);
-  ofbPlayed.forEach(om => {
-    const hId = nameToId[normName(om.team1)];
-    const aId = nameToId[normName(om.team2)];
-    if (!hId || !aId) return;
-    const cur = matches[matchIdx[`${hId}_${aId}`]];
-    if (cur?.finished==="TRUE") return;
-    applyResult(hId, aId,
-      om.score.ft[0], om.score.ft[1],
-      (om.goals1||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
-      (om.goals2||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
-      om.score.pen?.[0] ?? null,
-      om.score.pen?.[1] ?? null,
-    );
-  });
+  // ── PHASE 3: Apply knockout results now that matchIdx is correct ─────────────
+  applyGroupResults(ofbRaw.matches||[], wc26Games, espnGames);
 
   // Recalibrate xG ratings from actual results — runs every fetch automatically
   LIVE_PROFILE = computeDynamicProfiles(matches, teams);
