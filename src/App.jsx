@@ -301,10 +301,20 @@ async function loadAllData() {
       matches.filter(m => m.type === rnd)
         .sort((a,b) => String(a.id).localeCompare(String(b.id),undefined,{numeric:true}))
         .forEach(m => {
-          const hid = m.home_team_id && m.home_team_id !== "0" && m.home_team_id !== 0
-            ? m.home_team_id : koWinners2[String(m.home_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
-          const aid = m.away_team_id && m.away_team_id !== "0" && m.away_team_id !== 0
-            ? m.away_team_id : koWinners2[String(m.away_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
+          // For R16+ rounds, labels like "Winner of match 73" must resolve via koWinners2
+          // (real results). m.home_team_id was stamped by Phase 2 using Poisson predictions
+          // which may be wrong — always prefer koWinners2 when the label points to a match.
+          function resolveP4(label, knownId) {
+            if (label) {
+              let lm = label.match(/winner.*?(\d+)/i);
+              if (lm && koWinners2[lm[1]] != null) return koWinners2[lm[1]];
+              lm = label.match(/loser.*?(\d+)/i);
+              if (lm && koWinners2[`L${lm[1]}`] != null) return koWinners2[`L${lm[1]}`];
+            }
+            return knownId && knownId !== "0" && knownId !== 0 ? knownId : null;
+          }
+          const hid = resolveP4(m.home_team_label, m.home_team_id);
+          const aid = resolveP4(m.away_team_label, m.away_team_id);
           // Always read the CURRENT match record (Phase 3 may have replaced it in-place)
           const idx = matchIdIdx[String(m.id)];
           const rec = idx != null ? matches[idx] : m;
@@ -796,25 +806,24 @@ function MatchDetail({game,tMap,sMap,onClose,mob,scenario="base"}) {
 
 // ── FIXTURES TAB ─────────────────────────────────────────────────────────────
 
-function FixturesTab({matches,tMap,sMap,tables,mob,scenario="base"}) {
+function FixturesTab({matches,tMap,sMap,mob,scenario="base"}) {
   const [sel,setSel]=useState(null);
   const [stage,setStage]=useState("group");
   const [grp,setGrp]=useState("ALL");
   const [teamQ,setTeamQ]=useState("");
   const [teamFilter,setTeamFilter]=useState(null); // {id, name_en, flag}
 
-  // Build a map from match id → {hid, aid} by running the tournament simulation.
-  // This resolves knockout labels like "Winner Group E" into real team IDs.
+  // Knockout team IDs are stamped directly onto match records by loadAllData Phases 2+4.
+  // Read them from the matches array — no need to re-run the full tournament simulation.
   const resolvedTeams = useMemo(() => {
-    if (!tables) return {};
-    const sim = runTournamentSim(matches, tMap, sMap, tables, scenario);
-    if (!sim) return {};
     const map = {};
-    Object.values(sim.roundResults).flat().forEach(r => {
-      map[String(r.id)] = {hid: r.hid, aid: r.aid};
+    matches.forEach(m => {
+      if (m.type !== "group") {
+        map[String(m.id)] = {hid: m.home_team_id, aid: m.away_team_id};
+      }
     });
     return map;
-  }, [matches, tMap, sMap, tables, scenario]);
+  }, [matches]);
 
   const stages=[{id:"group",l:"Group"},{id:"r32",l:"R32"},{id:"r16",l:"R16"},{id:"qf",l:"QF"},{id:"sf",l:"SF"},{id:"third",l:"3rd"},{id:"final",l:"Final"}];
 
@@ -1018,11 +1027,6 @@ function FixturesTab({matches,tMap,sMap,tables,mob,scenario="base"}) {
 function GroupsTab({tables,matches,tMap,sMap,mob,scenario="base"}) {
   // Compute standings: uses real API data when available, otherwise simulates
   const computed = useMemo(()=>simGroupStage(matches,tMap,sMap,tables,scenario),[matches,tMap,sMap,tables,scenario]);
-
-  // For display: prefer API table row if it has real data (pts or mp > 0),
-  // otherwise fall back to simulated row
-  const apiMap = {};
-  tables.forEach(g => { apiMap[g.group] = {}; g.teams.forEach(t => { apiMap[g.group][t.team_id] = t; }); });
 
   const groups = Object.entries(computed).sort(([a],[b])=>a.localeCompare(b));
 
@@ -1957,7 +1961,7 @@ export default function App() {
       {/* Content */}
       {!loading&&(
         <main style={{flex:1,overflowY:"auto",padding:mob?"10px":"14px 20px",paddingBottom:`calc(16px + env(safe-area-inset-bottom,0px))`}}>
-          {tab==="fixtures"  &&<FixturesTab   matches={matches} tMap={tMap} sMap={sMap} tables={tables} mob={mob} scenario={scenario}/>}
+          {tab==="fixtures"  &&<FixturesTab   matches={matches} tMap={tMap} sMap={sMap} mob={mob} scenario={scenario}/>}
           {tab==="groups"    &&<GroupsTab     tables={tables} matches={matches} tMap={tMap} sMap={sMap} mob={mob} scenario={scenario}/>}
           {tab==="teams"     &&<TeamsTab      tMap={tMap} mob={mob}/>}
           {tab==="simulate"  &&<SimulateTab   tMap={tMap} sMap={sMap} mob={mob} scenario={scenario}/>}
