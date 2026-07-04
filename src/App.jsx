@@ -347,6 +347,9 @@ async function loadAllData() {
     rebuildMatchIdx();
   }
 
+  // ── PHASE 5: Apply R16/QF/SF/Final results now that matchIdx has real team IDs ─
+  applyGroupResults(ofbRaw.matches||[], wc26Games, espnGames);
+
   // Recalibrate xG ratings from actual results — runs every fetch automatically
   LIVE_PROFILE = computeDynamicProfiles(matches, teams);
 
