@@ -49,14 +49,17 @@ async function fetchWC26() {
 
 // Fetch ESPN scoreboard for yesterday + today + tomorrow to catch just-finished matches
 async function fetchESPN() {
+  // Fetch all dates from R32 start (Jun 28) through 3 days ahead to capture full knockout history
   const now = new Date();
-  const days = [-1, 0, 1].map(offset => {
-    const d = new Date(now);
-    d.setDate(d.getDate() + offset);
-    return d.toISOString().slice(0, 10).replace(/-/g, "");
-  });
+  const r32Start = new Date("2026-06-28");
+  const end = new Date(now);
+  end.setDate(end.getDate() + 3);
+  const dates = [];
+  for (let d = new Date(r32Start); d <= end; d.setDate(d.getDate() + 1)) {
+    dates.push(new Date(d).toISOString().slice(0, 10).replace(/-/g, ""));
+  }
   const results = [];
-  await Promise.all(days.map(async date => {
+  await Promise.all(dates.map(async date => {
     try {
       const data = await fetch(`${ESPN_BASE}?dates=${date}`, {cache:"no-store"}).then(r => r.json());
       (data.events || []).forEach(ev => {
@@ -65,11 +68,22 @@ async function fetchESPN() {
         const home = comp.competitors?.find(c => c.homeAway === "home");
         const away = comp.competitors?.find(c => c.homeAway === "away");
         if (!home || !away) return;
+        // Extract penalty scores from linescores if available (shootout period)
+        const ls = comp.linescores || [];
+        const penPeriod = ls.find(l => /pen/i.test(l.period?.displayValue || "") || l.period?.number > 4);
+        let penHome = null, penAway = null;
+        if (penPeriod) {
+          const hIdx = comp.competitors?.indexOf(home);
+          const aIdx = comp.competitors?.indexOf(away);
+          penHome = penPeriod.value?.[hIdx] ?? null;
+          penAway = penPeriod.value?.[aIdx] ?? null;
+        }
         results.push({
           team1:  normName(home.team?.displayName || ""),
           team2:  normName(away.team?.displayName || ""),
           score1: parseInt(home.score || "0", 10),
           score2: parseInt(away.score || "0", 10),
+          penHome, penAway,
         });
       });
     } catch { /* ESPN may be blocked or unavailable */ }
@@ -139,7 +153,8 @@ async function loadAllData() {
   function applyGroupResults(allOfb, allWc26, allEspn) {
     allEspn.forEach(eg => {
       const hId = nameToId[eg.team1], aId = nameToId[eg.team2];
-      if (hId && aId) applyResult(hId, aId, eg.score1, eg.score2);
+      if (hId && aId) applyResult(hId, aId, eg.score1, eg.score2, "null", "null",
+        eg.penHome ?? null, eg.penAway ?? null);
     });
     allWc26.filter(m => m.finished==="TRUE" || m.finished===true).forEach(m => {
       const hId = nameToId[normName(m.home_team_name_en || "")];
@@ -270,6 +285,48 @@ async function loadAllData() {
 
   // ── PHASE 3: Apply knockout results now that matchIdx is correct ─────────────
   applyGroupResults(ofbRaw.matches||[], wc26Games, espnGames);
+
+  // ── PHASE 4: Re-resolve winner chain with real results, stamp R16+ team IDs ──
+  // Phase 2 used Poisson to predict R32 winners (real results weren't in yet).
+  // Now that Phase 3 has applied real R32 scores, recompute koWinners from actual
+  // results and re-stamp home/away IDs for R16, QF, SF, Final match slots.
+  {
+    const koWinners2 = {};
+    ["r32","r16","qf","sf","third","final"].forEach(rnd => {
+      matches.filter(m => m.type === rnd)
+        .sort((a,b) => String(a.id).localeCompare(String(b.id),undefined,{numeric:true}))
+        .forEach(m => {
+          const hid = m.home_team_id && m.home_team_id !== "0" && m.home_team_id !== 0
+            ? m.home_team_id : koWinners2[String(m.home_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
+          const aid = m.away_team_id && m.away_team_id !== "0" && m.away_team_id !== 0
+            ? m.away_team_id : koWinners2[String(m.away_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
+          // For R16+ slots that still have home_team_id=0, stamp the resolved winner ID
+          const idx = matchIdIdx[String(m.id)];
+          if (idx != null && hid && aid) {
+            matches[idx] = {...matches[idx], home_team_id: hid, away_team_id: aid};
+          }
+          // Determine real winner (from actual result) or predicted winner
+          if (m.finished === "TRUE" && m.home_score != null) {
+            const hg = +m.home_score, ag = +m.away_score;
+            let winner = hg > ag ? hid : ag > hg ? aid : null;
+            if (!winner) {
+              winner = m.pen_home != null
+                ? (+m.pen_home > +m.pen_away ? hid : aid)
+                : (hid || aid);
+            }
+            koWinners2[String(m.id)] = winner;
+            koWinners2[`L${m.id}`] = winner === hid ? aid : hid;
+          } else if (hid && aid) {
+            const hn = idToName[hid], an = idToName[aid];
+            const res = hn && an ? calcMatch(hn, an, "UEFA", 70000, "base") : null;
+            const winner = res ? (res.W >= res.L ? hid : aid) : hid;
+            koWinners2[String(m.id)] = winner;
+            koWinners2[`L${m.id}`] = winner === hid ? aid : hid;
+          }
+        });
+    });
+    rebuildMatchIdx();
+  }
 
   // Recalibrate xG ratings from actual results — runs every fetch automatically
   LIVE_PROFILE = computeDynamicProfiles(matches, teams);
