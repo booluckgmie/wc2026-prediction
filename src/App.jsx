@@ -203,13 +203,15 @@ async function loadAllData() {
         }
         return;
       }
+      // Use AET score when extra time was played (definitive result); fallback to FT
+      const finalScore = om.score.et ?? om.score.ft;
       matches[idx] = {
         ...existing,
         home_team_id: hId,
         away_team_id: aId,
         finished: "TRUE",
-        home_score: String(om.score.ft[0]),
-        away_score: String(om.score.ft[1]),
+        home_score: String(finalScore[0]),
+        away_score: String(finalScore[1]),
         home_scorers: (om.goals1||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
         away_scorers: (om.goals2||[]).map(g=>`${g.name} ${g.minute}'`).join(", ")||"null",
         pen_home: penH != null ? String(penH) : null,
