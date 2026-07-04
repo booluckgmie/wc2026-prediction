@@ -185,31 +185,33 @@ async function loadAllData() {
   // Knockout fixtures have home/away team IDs = 0 in rezarahimiani. We resolve
   // them from group standings so applyResult() can find them by ID key.
   {
-    // Compute group standings from the now-merged group results
+    // Compute group standings from live match data (same priority as simGroupStage).
+    // Live OFB/ESPN data in the matches array is always used when available;
+    // API table is only a fallback for groups with zero live results.
     const grpSt = {};
+    // Seed all teams in every group
     matches.filter(m => m.type==="group" && m.group).forEach(m => {
       if (!grpSt[m.group]) grpSt[m.group] = {};
       [m.home_team_id, m.away_team_id].forEach(tid => {
         if (tid && !grpSt[m.group][tid])
-          grpSt[m.group][tid] = {team_id:tid,pts:0,gd:0,gf:0};
+          grpSt[m.group][tid] = {team_id:tid,pts:0,gd:0,gf:0,mp:0};
       });
     });
-    // Apply API table data (handles groups not yet in OFB)
-    tables.forEach(g => {
-      if (g.teams.some(t => t.pts > 0 || t.mp > 0)) {
-        grpSt[g.group] = {};
-        g.teams.forEach(t => { grpSt[g.group][t.team_id] = t; });
-      }
-    });
-    // Overlay live match scores
+    // Accumulate from every finished group match (OFB/ESPN applied in Phase 1)
     matches.filter(m => m.type==="group" && m.finished==="TRUE" && m.home_score!=null).forEach(m => {
       const hg = +m.home_score, ag = +m.away_score;
       const he = grpSt[m.group]?.[m.home_team_id];
       const ae = grpSt[m.group]?.[m.away_team_id];
-      // Only accumulate if NOT already counted via API table
-      if (he && !he.mp) {
-        he.pts += hg>ag?3:hg===ag?1:0; he.gd += hg-ag; he.gf += hg;
-        ae.pts += ag>hg?3:ag===hg?1:0; ae.gd += ag-hg; ae.gf += ag;
+      if (!he || !ae) return;
+      he.mp++; he.pts += hg>ag?3:hg===ag?1:0; he.gd += hg-ag; he.gf += hg;
+      ae.mp++; ae.pts += ag>hg?3:ag===hg?1:0; ae.gd += ag-hg; ae.gf += ag;
+    });
+    // For groups with NO live data at all, fall back to API table
+    tables.forEach(g => {
+      const hasLive = Object.values(grpSt[g.group]||{}).some(t => t.mp > 0);
+      if (!hasLive && g.teams.some(t => t.pts > 0 || t.mp > 0)) {
+        grpSt[g.group] = {};
+        g.teams.forEach(t => { grpSt[g.group][t.team_id] = t; });
       }
     });
     const sortedGroups = {};
