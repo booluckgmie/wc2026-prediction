@@ -49,13 +49,15 @@ async function fetchWC26() {
 
 // Fetch ESPN scoreboard for yesterday + today + tomorrow to catch just-finished matches
 async function fetchESPN() {
-  // Fetch all dates from R32 start (Jun 28) through 3 days ahead to capture full knockout history
+  // Fetch all WC2026 dates: group stage starts Jun 11, through 3 days ahead.
+  // Full coverage ensures group standings and knockout results all come from ESPN
+  // even when OFB/WC26 lag behind or are unavailable.
   const now = new Date();
-  const r32Start = new Date("2026-06-28");
+  const tourneyStart = new Date("2026-06-11");
   const end = new Date(now);
   end.setDate(end.getDate() + 3);
   const dates = [];
-  for (let d = new Date(r32Start); d <= end; d.setDate(d.getDate() + 1)) {
+  for (let d = new Date(tourneyStart); d <= end; d.setDate(d.getDate() + 1)) {
     dates.push(new Date(d).toISOString().slice(0, 10).replace(/-/g, ""));
   }
   const results = [];
@@ -349,6 +351,88 @@ async function loadAllData() {
 
   // ── PHASE 5: Apply R16/QF/SF/Final results now that matchIdx has real team IDs ─
   applyGroupResults(ofbRaw.matches||[], wc26Games, espnGames);
+
+  // ── PHASE 6: Label-based safety net for R32 matches still unfinished ──────────
+  // If Phase 2 stamped wrong team IDs (e.g. stale API table picked Sweden instead
+  // of Paraguay), matchIdx keys are wrong and Phase 3/5 silently skips the result.
+  // Phase 6 re-resolves R32 slots by matching each live result's team names against
+  // the slot's group label (e.g. "2D" → must be the 2nd-place team from Group D).
+  {
+    // Build team→{group,pos} from the same sortedGroups used in Phase 2.
+    // Re-compute here from the final live standings.
+    const grpSt6 = {};
+    matches.filter(m => m.type==="group" && m.group).forEach(m => {
+      if (!grpSt6[m.group]) grpSt6[m.group] = {};
+      [m.home_team_id, m.away_team_id].forEach(tid => {
+        if (tid && !grpSt6[m.group][tid])
+          grpSt6[m.group][tid] = {team_id:tid,pts:0,gd:0,gf:0,mp:0};
+      });
+    });
+    matches.filter(m => m.type==="group" && m.finished==="TRUE" && m.home_score!=null).forEach(m => {
+      const hg=+m.home_score, ag=+m.away_score;
+      const he=grpSt6[m.group]?.[m.home_team_id];
+      const ae=grpSt6[m.group]?.[m.away_team_id];
+      if (!he||!ae) return;
+      he.mp++; he.pts+=hg>ag?3:hg===ag?1:0; he.gd+=hg-ag; he.gf+=hg;
+      ae.mp++; ae.pts+=ag>hg?3:ag===hg?1:0; ae.gd+=ag-hg; ae.gf+=ag;
+    });
+    tables.forEach(g => {
+      const hasLive = Object.values(grpSt6[g.group]||{}).some(t=>t.mp>0);
+      if (!hasLive && g.teams.some(t=>t.pts>0||t.mp>0)) {
+        grpSt6[g.group] = {};
+        g.teams.forEach(t => { grpSt6[g.group][t.team_id] = t; });
+      }
+    });
+    const sortedGroups6 = {};
+    Object.entries(grpSt6).forEach(([g,obj]) => {
+      sortedGroups6[g] = Object.values(obj).sort((a,b)=>b.pts-a.pts||b.gd-a.gd||b.gf-a.gf);
+    });
+    const teamMeta6 = {}; // teamId → {group, pos (1-indexed)}
+    Object.entries(sortedGroups6).forEach(([g, arr]) => {
+      arr.forEach((t,i) => { teamMeta6[t.team_id] = {group:g, pos:i+1}; });
+    });
+
+    function labelCoversTeam6(label, meta) {
+      if (!label || !meta) return false;
+      const {group, pos} = meta;
+      if (pos===1) return new RegExp(`^1${group}$`,'i').test(label)||new RegExp(`(?:winner|1st)[^A-Z]*${group}`,'i').test(label);
+      if (pos===2) return new RegExp(`^2${group}$`,'i').test(label)||new RegExp(`(?:runner.?up|2nd)[^A-Z]*${group}`,'i').test(label);
+      return false;
+    }
+
+    // Collect all live results into a flat list
+    const liveResults6 = [];
+    espnGames.forEach(eg => liveResults6.push({t1:eg.team1,t2:eg.team2,s1:eg.score1,s2:eg.score2,ph:eg.penHome,pa:eg.penAway}));
+    wc26Games.filter(m=>m.finished==="TRUE"||m.finished===true).forEach(m =>
+      liveResults6.push({t1:normName(m.home_team_name_en||""),t2:normName(m.away_team_name_en||""),s1:+m.home_score,s2:+m.away_score,ph:m.pen_home??null,pa:m.pen_away??null}));
+    (ofbRaw.matches||[]).filter(m=>m.score?.ft).forEach(om =>
+      liveResults6.push({t1:normName(om.team1),t2:normName(om.team2),s1:om.score.ft[0],s2:om.score.ft[1],ph:om.score.pen?.[0]??null,pa:om.score.pen?.[1]??null}));
+
+    // For each still-unfinished R32 match with group labels, try to match a live result
+    matches.filter(m=>m.type==="r32"&&m.finished!=="TRUE"&&(m.home_team_label||m.away_team_label)).forEach(m => {
+      const hl=m.home_team_label, al=m.away_team_label;
+      for (const {t1,t2,s1,s2,ph,pa} of liveResults6) {
+        const id1=nameToId[t1], id2=nameToId[t2];
+        if (!id1||!id2) continue;
+        const meta1=teamMeta6[id1], meta2=teamMeta6[id2];
+        const fwd = labelCoversTeam6(hl,meta1)&&labelCoversTeam6(al,meta2);
+        const rev = labelCoversTeam6(hl,meta2)&&labelCoversTeam6(al,meta1);
+        if (!fwd&&!rev) continue;
+        const [hId,aId,hs,as_,hph,hpa] = fwd
+          ? [id1,id2,s1,s2,ph,pa]
+          : [id2,id1,s2,s1,pa,ph];
+        const idx=matchIdIdx[String(m.id)];
+        if (idx!=null) {
+          matches[idx] = {...matches[idx], home_team_id:hId, away_team_id:aId,
+            finished:"TRUE", home_score:String(hs), away_score:String(as_),
+            pen_home:hph!=null?String(hph):null, pen_away:hpa!=null?String(hpa):null};
+          // Update matchIdx so subsequent rounds can resolve winners
+          rebuildMatchIdx();
+        }
+        break;
+      }
+    });
+  }
 
   // Recalibrate xG ratings from actual results — runs every fetch automatically
   LIVE_PROFILE = computeDynamicProfiles(matches, teams);
