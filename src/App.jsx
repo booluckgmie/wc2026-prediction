@@ -68,16 +68,13 @@ async function fetchESPN() {
         const home = comp.competitors?.find(c => c.homeAway === "home");
         const away = comp.competitors?.find(c => c.homeAway === "away");
         if (!home || !away) return;
-        // Extract penalty scores from linescores if available (shootout period)
-        const ls = comp.linescores || [];
-        const penPeriod = ls.find(l => /pen/i.test(l.period?.displayValue || "") || l.period?.number > 4);
-        let penHome = null, penAway = null;
-        if (penPeriod) {
-          const hIdx = comp.competitors?.indexOf(home);
-          const aIdx = comp.competitors?.indexOf(away);
-          penHome = penPeriod.value?.[hIdx] ?? null;
-          penAway = penPeriod.value?.[aIdx] ?? null;
-        }
+        // Extract penalty scores from per-competitor linescores (pen/shootout period)
+        // ESPN stores linescores on each competitor object, not on the competition
+        const isPenPeriod = l => /pen|pk|shootout/i.test(l.period?.displayValue || "") || (l.period?.number ?? 0) >= 5;
+        const homePen = (home.linescores || []).find(isPenPeriod);
+        const awayPen = (away.linescores || []).find(isPenPeriod);
+        let penHome = homePen?.value != null ? Math.round(homePen.value) : null;
+        let penAway = awayPen?.value != null ? Math.round(awayPen.value) : null;
         results.push({
           team1:  normName(home.team?.displayName || ""),
           team2:  normName(away.team?.displayName || ""),
@@ -134,9 +131,17 @@ async function loadAllData() {
       [sc1, sc2] = [scorers2, scorers1];
       [ph, pa] = [penA, penH];
     }
-    if (matches[idx]?.finished === "TRUE") return false; // already have a result
+    const existing = matches[idx];
+    if (existing?.finished === "TRUE") {
+      // Already have the FT result — but allow a later source to add penalty data
+      // (e.g. ESPN sets FT 1-1 first, then WC26/OFB adds pen 2-3)
+      if (ph != null && existing.pen_home == null) {
+        matches[idx] = {...existing, pen_home: String(ph), pen_away: pa != null ? String(pa) : null};
+      }
+      return false;
+    }
     matches[idx] = {
-      ...matches[idx],
+      ...existing,
       finished:     "TRUE",
       home_score:   String(hs),
       away_score:   String(as_),
@@ -300,18 +305,20 @@ async function loadAllData() {
             ? m.home_team_id : koWinners2[String(m.home_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
           const aid = m.away_team_id && m.away_team_id !== "0" && m.away_team_id !== 0
             ? m.away_team_id : koWinners2[String(m.away_team_label?.match?.(/winner.*?(\d+)/i)?.[1])] ?? null;
-          // For R16+ slots that still have home_team_id=0, stamp the resolved winner ID
+          // Always read the CURRENT match record (Phase 3 may have replaced it in-place)
           const idx = matchIdIdx[String(m.id)];
+          const rec = idx != null ? matches[idx] : m;
+          // Stamp resolved IDs into the record (preserves Phase 3 result data)
           if (idx != null && hid && aid) {
-            matches[idx] = {...matches[idx], home_team_id: hid, away_team_id: aid};
+            matches[idx] = {...rec, home_team_id: hid, away_team_id: aid};
           }
-          // Determine real winner (from actual result) or predicted winner
-          if (m.finished === "TRUE" && m.home_score != null) {
-            const hg = +m.home_score, ag = +m.away_score;
+          // Determine real winner from actual result, or fall back to Poisson prediction
+          if (rec.finished === "TRUE" && rec.home_score != null) {
+            const hg = +rec.home_score, ag = +rec.away_score;
             let winner = hg > ag ? hid : ag > hg ? aid : null;
             if (!winner) {
-              winner = m.pen_home != null
-                ? (+m.pen_home > +m.pen_away ? hid : aid)
+              winner = rec.pen_home != null
+                ? (+rec.pen_home > +rec.pen_away ? hid : aid)
                 : (hid || aid);
             }
             koWinners2[String(m.id)] = winner;
